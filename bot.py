@@ -190,9 +190,67 @@ async def _graceful_shutdown():
         logger.warning("Buffer flush on shutdown failed: %s", e)
 
 
+
+# Isolated legacy Android migration page. This listener does not use the
+# Telegram bot, database, admin endpoints, cookies, or user-supplied redirects.
+LEGACY_UPDATE_PORT = 8091
+LEGACY_UPDATE_URL = "https://betamovies4u.vercel.app/app"
+LEGACY_UPDATE_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MOVIE BOX update</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080b11;color:#f4f7fc;font-family:system-ui,sans-serif;min-height:100vh;display:grid;place-items:center;padding:20px}
+main{width:min(100%,420px);padding:26px;background:#111827;border:1px solid #22617c;border-radius:22px;box-shadow:0 16px 48px #0008}
+small{color:#79d9ff;font-weight:700;letter-spacing:.08em}h1{font-size:26px;margin:10px 0 14px}p{font-size:15px;line-height:1.6;color:#ced6e3}
+a{display:block;text-align:center;text-decoration:none;background:#16b6eb;color:#04111a;font-weight:800;padding:15px;border-radius:13px;margin-top:22px}
+.note{font-size:13px;color:#aab5c5;margin:14px 0 0;overflow-wrap:anywhere}
+</style></head><body><main role="dialog" aria-labelledby="title">
+<small>BETA BOT HUB</small><h1 id="title">MOVIE BOX update available</h1>
+<p>This older app uses a retired website address. Get the current Android app from our official download page.</p>
+<p>Back up important app data first. The original signing identity has changed, so the first migration may require uninstalling the old app. Future updates signed with the same new key can install in place.</p>
+<a href="https://betamovies4u.vercel.app/app">Open official download page</a>
+<p class="note">If the button does not open your browser, visit betamovies4u.vercel.app/app directly. Installation is optional.</p>
+</main></body></html>"""
+LEGACY_UPDATE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+def create_legacy_update_app():
+    app = web.Application(client_max_size=1024)
+    async def notice(request):
+        return web.Response(text=LEGACY_UPDATE_HTML, content_type="text/html", headers=LEGACY_UPDATE_HEADERS)
+    async def download_page(request):
+        return web.HTTPFound(location=LEGACY_UPDATE_URL, headers=LEGACY_UPDATE_HEADERS)
+    app.router.add_get("/", notice)
+    app.router.add_get("/app", download_page)
+    app.router.add_get("/api/apk", download_page)
+    return app
+
+async def start_legacy_update_listener():
+    # Never expose or repurpose the bot's regular HTTP port.
+    if int(PORT) == LEGACY_UPDATE_PORT:
+        logger.warning("Legacy update listener disabled: dedicated port conflicts with bot port")
+        return None
+    runner = web.AppRunner(create_legacy_update_app(), access_log=None)
+    try:
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", LEGACY_UPDATE_PORT).start()
+        logger.info("Isolated legacy Android update notice listening on port %d", LEGACY_UPDATE_PORT)
+        return runner
+    except Exception:
+        await runner.cleanup()
+        logger.exception("Legacy update listener could not start; bot remains unchanged")
+        return None
+
 async def Ftmbotzx_start():
     runner = None
+    legacy_runner = None
     try:
+        legacy_runner = await start_legacy_update_listener()
         temp.LAST_HEARTBEAT = time.monotonic()
         temp.BOT_HEALTHY = True
 
@@ -304,6 +362,11 @@ async def Ftmbotzx_start():
         raise
     finally:
         await _graceful_shutdown()
+        if legacy_runner is not None:
+            try:
+                await legacy_runner.cleanup()
+            except Exception:
+                pass
         if runner is not None:
             try:
                 await runner.cleanup()
