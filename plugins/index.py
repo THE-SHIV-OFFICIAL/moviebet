@@ -9,6 +9,7 @@ from database.ia_filterdb import save_file
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from utils import temp
 from util.fast_index import extract_media
+from util.autoindex import autoindex
 from database.config_db import mdb
 
 _manual_idx_col = mdb.db["manual_index_job"]
@@ -384,6 +385,8 @@ async def auto_index_channel(client, message):
     try:
         if getattr(message, "outgoing", False):
             return
+        if autoindex.is_archive_only_message(message):
+            return
         # Verify message has supported media
         if not message.media or message.media not in [enums.MessageMediaType.VIDEO, enums.MessageMediaType.AUDIO, enums.MessageMediaType.DOCUMENT]:
             return
@@ -435,3 +438,4 @@ async def auto_index_channel(client, message):
             
     except Exception as e:
         logger.exception(f"❌ AUTO-INDEX ERROR on message {message.id}: {e}")
+

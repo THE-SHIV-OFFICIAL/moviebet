@@ -16,6 +16,7 @@
 """
 import asyncio
 import logging
+from html import escape
 import re
 
 from pyrogram import Client, filters, enums
@@ -76,6 +77,7 @@ def _status_text() -> str:
         f"👤 Userbot : {acc}",
         f"🔁 Status  : {state}",
         f"📦 Routes  : <code>{len(ai.routes)}</code>",
+        "📁 /indexall: Video • Photo • PDF",
         f"✅ Copied  : <code>{ai.stats['copied']}</code>   ❌ Failed : <code>{ai.stats['failed']}</code>",
         "",
         "<b>Commands</b>",
@@ -322,9 +324,17 @@ def _job_text(job: dict, final: bool = False) -> str:
     elif total_media > 0:
         pct = min(99, int(scanned * 100 / total_media))
     else:
-        done = max(0, int(job.get("next_id", 1)) - 1)
-        total = max(int(job.get("last_id", 1)), 1)
-        pct = min(99, int(done * 100 / total))
+        low = int(job.get("next_id", 1))
+        high = int(job.get("last_id", 0))
+        span = max(1, high - low + 1)
+        phases = ("video", "photo", "doc")
+        progress = sum(
+            1 if job.get(f"{phase}_done") else
+            max(0, min(1, (high - int(job[f"{phase}_offset_id"]) + 1) / span))
+            if job.get(f"{phase}_offset_id") else 0
+            for phase in phases
+        )
+        pct = min(99, int(100 * progress / len(phases)))
 
     bar = _progress_bar(pct)
     count_line = (
@@ -339,11 +349,15 @@ def _job_text(job: dict, final: bool = False) -> str:
         f"{count_line}\n\n"
         f"📥 Source : <code>{job['src']}</code>\n"
         f"📤 Destination : <code>{job['dest']}</code>\n"
-        f"🎬 Index ke liye bheje : <code>{job['copied']}</code>\n"
+        f"✅ Copied & indexed : <code>{job['copied']}</code>\n"
+        f"🎬 Video : <code>{job.get('video_copied', 0)}</code>\n"
+        f"🖼 Photo : <code>{job.get('photo_copied', 0)}</code>\n"
+        f"📄 PDF : <code>{job.get('pdf_copied', 0)}</code>\n"
         f"♻️ Duplicate skip : <code>{job['dup']}</code>\n"
-        f"⏭ Non-video skip : <code>{job['skipped']}</code>\n"
+        f"⏭ Unsupported skip : <code>{job['skipped']}</code>\n"
+        f"🔒 Protected skip : <code>{job.get('protected', 0)}</code>\n"
         f"⚠️ Failed : <code>{job['failed']}</code>"
-        + (f"\n\n<code>{job.get('error')}</code>" if job.get("error") else "")
+        + (f"\n\n<code>{escape(str(job.get('error')))}</code>" if job.get("error") else "")
     )
 
 
@@ -353,6 +367,7 @@ async def indexall_cmd(client, message):
     if not args or len(args) > 3:
         return await message.reply_text(
             "Usage: <code>/indexall &lt;source&gt; [destination] [start_id|fresh]</code>\n\n"
+            "Video, Photo aur PDF copy + index honge. Sirf authorized, forwardable content use karein.\n\n"
             "Examples:\n"
             "• <code>/indexall -1001164025429 -1003910381589</code>\n"
             "• <code>/indexall -1001164025429 -1003910381589 5000</code> (5000th message se start)\n"
@@ -364,7 +379,7 @@ async def indexall_cmd(client, message):
 
     resume = True
     start_id = 1
-    dst_ref = CHANNELS[0] if CHANNELS else None
+    dst_ref = None
 
     if len(args) == 2:
         if args[1].lower() == "fresh":
@@ -379,12 +394,14 @@ async def indexall_cmd(client, message):
             resume = False
         elif args[2].isdigit() and int(args[2]) > 0:
             start_id = int(args[2])
-
-    if not dst_ref:
-        return await message.reply_text("❌ Destination channel do ya <code>CHANNELS</code> env set karo.", parse_mode=enums.ParseMode.HTML)
+        else:
+            return await message.reply_text("❌ Last argument positive message ID ya fresh hona chahiye.")
 
     try:
         src = await autoindex.resolve_chat(_parse_ref(args[0]))
+        dst_ref = dst_ref or autoindex.routes.get(src.id) or (CHANNELS[0] if CHANNELS else None)
+        if not dst_ref:
+            return await message.reply_text("❌ Destination channel do ya /addindex se route set karo.")
         dst = await autoindex.resolve_chat(dst_ref)
     except Exception as e:
         return await message.reply_text(
@@ -411,8 +428,8 @@ async def indexall_cmd(client, message):
         job = await autoindex.start_job(src.id, dst.id, notify, resume=resume, start_id=start_id)
     except Exception as e:
         return await status.edit_text(f"❌ {e}")
-    # Auto-index ON: ab is source me aane wali nayi videos apne aap destination me jayengi
-    await autoindex.add_route(src.id, dst.id)
+    # Explicit /indexall opts this route into all three supported media kinds.
+    await autoindex.add_route(src.id, dst.id, all_media=True)
     if not autoindex.enabled:
         await autoindex.set_enabled(True)
     await status.edit_text(_job_text(job), parse_mode=enums.ParseMode.HTML)
@@ -506,3 +523,4 @@ async def _run_apienrich(api_db, sts):
             pass
     finally:
         _ENRICH["running"] = False
+
