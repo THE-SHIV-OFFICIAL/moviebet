@@ -257,6 +257,8 @@ class AutoIndex:
             {"$set": {
                 "source_chat_id": m.chat.id,
                 "source_message_id": m.id,
+                "status": "copied",
+                "requested_destination_chat_id": dest,
                 "destination_chat_id": dest,
                 "destination_message_id": copied.id,
                 "media_type": kind,
@@ -270,19 +272,42 @@ class AutoIndex:
             upsert=True,
         )
 
+    async def _record_source_only(self, m: Message, dest: int, kind: str, key: str) -> None:
+        """Index protected media's minimal metadata privately, without copying its content."""
+        media = getattr(m, "video", None) or getattr(m, "photo", None) or getattr(m, "document", None)
+        await _media_col.update_one(
+            {"_id": key},
+            {"$set": {
+                "source_chat_id": m.chat.id,
+                "source_message_id": m.id,
+                "status": "protected_source_only",
+                "requested_destination_chat_id": dest,
+                "destination_chat_id": None,
+                "destination_message_id": None,
+                "media_type": kind,
+                "file_name": getattr(media, "file_name", None) or f"{kind}_{m.id}",
+                "file_size": getattr(media, "file_size", 0) or 0,
+                "indexed_at": time.time(),
+            }},
+            upsert=True,
+        )
+
     async def _copy_one(self, m: Message, dest: int) -> str:
-        """Copy only forwardable content. Duplicate checking is per source/destination."""
+        """Copy forwardable media; record protected media as source-only metadata."""
         kind = self.media_kind(m)
         if not kind:
             return "failed"
-        if getattr(m, "has_protected_content", False) or getattr(m.chat, "has_protected_content", False):
-            return "protected"
         key = f"{m.chat.id}:{dest}:{m.id}"
         async with self._copy_lock:
-            if await _media_col.find_one({"_id": key}, {"_id": 1}):
+            existing = await _media_col.find_one({"_id": key}, {"status": 1})
+            if existing and existing.get("status") != "protected_source_only":
                 self._pending_copies.pop(key, None)
                 return "dup"
             copied = self._pending_copies.get(key)
+            if copied is None and (getattr(m, "has_protected_content", False) or getattr(m.chat, "has_protected_content", False)):
+                if not existing:
+                    await self._record_source_only(m, dest, kind, key)
+                return "protected"
             if copied is None:
                 for _ in range(4):
                     try:
@@ -292,6 +317,8 @@ class AutoIndex:
                         logger.warning("AutoIndex FloodWait %ss", e.value)
                         await asyncio.sleep(e.value + 1)
                     except ChatForwardsRestricted:
+                        if not existing:
+                            await self._record_source_only(m, dest, kind, key)
                         return "protected"
                     except Exception as e:
                         logger.warning("AutoIndex copy failed (%s): %s", m.id, e)

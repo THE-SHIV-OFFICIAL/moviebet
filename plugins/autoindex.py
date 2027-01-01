@@ -355,7 +355,7 @@ def _job_text(job: dict, final: bool = False) -> str:
         f"📄 PDF : <code>{job.get('pdf_copied', 0)}</code>\n"
         f"♻️ Duplicate skip : <code>{job['dup']}</code>\n"
         f"⏭ Unsupported skip : <code>{job['skipped']}</code>\n"
-        f"🔒 Protected skip : <code>{job.get('protected', 0)}</code>\n"
+        f"🔒 Protected (source index only) : <code>{job.get('protected', 0)}</code>\n"
         f"⚠️ Failed : <code>{job['failed']}</code>"
         + (f"\n\n<code>{escape(str(job.get('error')))}</code>" if job.get("error") else "")
     )
@@ -367,7 +367,7 @@ async def indexall_cmd(client, message):
     if not args or len(args) > 3:
         return await message.reply_text(
             "Usage: <code>/indexall &lt;source&gt; [destination] [start_id|fresh]</code>\n\n"
-            "Video, Photo aur PDF copy + index honge. Sirf authorized, forwardable content use karein.\n\n"
+            "Video, Photo aur PDF copy + index honge. Protected files ka sirf source metadata index hoga. Sirf authorized content use karein.\n\n"
             "Examples:\n"
             "• <code>/indexall -1001164025429 -1003910381589</code>\n"
             "• <code>/indexall -1001164025429 -1003910381589 5000</code> (5000th message se start)\n"

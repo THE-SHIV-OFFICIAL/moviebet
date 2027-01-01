@@ -132,13 +132,33 @@ class IndexAllTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["protected"], 2)
         self.assertEqual(job["skipped"], 1)
         self.assertEqual(len(self.app.copies), 4)
-        self.assertEqual(len(self.module._media_col.docs), 4)
+        self.assertEqual(len(self.module._media_col.docs), 6)
         record = self.module._media_col.docs["-1001:-1002:3"]
         self.assertEqual(record["destination_message_id"], 1003)
         self.assertEqual(record["media_type"], "pdf")
+        for mid in (6, 7):
+            protected = self.module._media_col.docs[f"-1001:-1002:{mid}"]
+            self.assertEqual(protected["status"], "protected_source_only")
+            self.assertIsNone(protected["destination_message_id"])
+            self.assertNotIn("file_id", protected)
+            self.assertNotIn("caption", protected)
         job = await self.run_job(resume=False)
         self.assertEqual(job["dup"], 4)
         self.assertEqual(len(self.app.copies), 4)
+
+    async def test_source_only_can_copy_if_protection_is_lifted(self):
+        item = msg(1, "document", "", "notes.pdf", protected=True)
+        self.app = MockApp([item])
+        job = await self.run_job()
+        self.assertEqual(job["protected"], 1)
+        self.assertEqual(self.app.copies, [])
+        item.has_protected_content = False
+        job = await self.run_job(resume=False)
+        self.assertEqual(job["pdf_copied"], 1)
+        self.assertEqual(len(self.app.copies), 1)
+        record = self.module._media_col.docs["-1001:-1002:1"]
+        self.assertEqual(record["status"], "copied")
+        self.assertEqual(record["destination_message_id"], 1001)
 
     async def test_resume_retries_failed_and_incremental_run(self):
         self.app = MockApp([msg(1, "video"), msg(2, "video"), msg(3, "photo")])
