@@ -31,6 +31,38 @@ _col = mdb.db["autoindex"]
 _CFG_ID = "cfg"
 _media_col = mdb.db["indexed_media"]
 INDEX_VERSION = 2
+COPY_TIMEOUT = 45
+DB_TIMEOUT = 20
+SCAN_TIMEOUT = 60
+COUNT_TIMEOUT = 12
+STATUS_TIMEOUT = 10
+MAX_INLINE_FLOOD_WAIT = 20
+
+
+class IndexRateLimited(RuntimeError):
+    def __init__(self, seconds):
+        self.retry_at = time.time() + seconds
+        super().__init__(f"Telegram flood wait: {seconds}s. Resume after the wait.")
+
+
+async def bounded_messages(iterator, timeout=SCAN_TIMEOUT):
+    # Bound each network-backed iterator step, not the whole channel scan.
+    iterator = iterator.__aiter__()
+    while True:
+        try:
+            item = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
+        except StopAsyncIteration:
+            return
+        yield item
+
+
+async def safe_notify(notify, job, final=False):
+    try:
+        await asyncio.wait_for(notify(job, final), timeout=STATUS_TIMEOUT)
+    except Exception:
+        # A Telegram status-message failure must not stop file indexing.
+        logger.debug("Index status notification failed", exc_info=True)
+
 
 ENV_SESSION = os.environ.get("USERBOT_SESSION", "").strip()
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp", ".tif", ".tiff")
@@ -117,7 +149,7 @@ class AutoIndex:
             api_id=API_ID,
             api_hash=API_HASH,
             session_string=session,
-            sleep_threshold=SLEEP_THRESHOLD,
+            sleep_threshold=0,  # report flood waits explicitly instead of silently hanging
             in_memory=True,
         )
         app.add_handler(MessageHandler(self._on_message, filters.create(self._media_filter)))
@@ -236,7 +268,7 @@ class AutoIndex:
             try:
                 if not self.app or not self.enabled or self.routes.get(src) != dest:
                     continue
-                m = await self.app.get_messages(src, msg_id)
+                m = await asyncio.wait_for(self.app.get_messages(src, msg_id), timeout=SCAN_TIMEOUT)
                 kind = self.media_kind(m)
                 if not kind or (kind != "video" and src not in self.all_media_routes):
                     continue
@@ -252,7 +284,7 @@ class AutoIndex:
     async def _record_copy(self, m: Message, copied: Message, dest: int, kind: str, key: str) -> None:
         """Persist a private, destination-addressable index; no media is stored in Mongo."""
         media = getattr(m, "video", None) or getattr(m, "photo", None) or getattr(m, "document", None)
-        await _media_col.update_one(
+        await asyncio.wait_for(_media_col.update_one(
             {"_id": key},
             {"$set": {
                 "source_chat_id": m.chat.id,
@@ -268,7 +300,7 @@ class AutoIndex:
                 "indexed_at": time.time(),
             }},
             upsert=True,
-        )
+        ), timeout=DB_TIMEOUT)
 
     async def _copy_one(self, m: Message, dest: int) -> str:
         """Copy only forwardable content. Duplicate checking is per source/destination."""
@@ -279,18 +311,21 @@ class AutoIndex:
             return "protected"
         key = f"{m.chat.id}:{dest}:{m.id}"
         async with self._copy_lock:
-            if await _media_col.find_one({"_id": key}, {"_id": 1}):
+            if await asyncio.wait_for(_media_col.find_one({"_id": key}, {"_id": 1}), timeout=DB_TIMEOUT):
                 self._pending_copies.pop(key, None)
                 return "dup"
             copied = self._pending_copies.get(key)
             if copied is None:
                 for _ in range(4):
                     try:
-                        copied = await self.app.copy_message(dest, m.chat.id, m.id)
+                        copied = await asyncio.wait_for(self.app.copy_message(dest, m.chat.id, m.id), timeout=COPY_TIMEOUT)
                         break
                     except FloodWait as e:
                         logger.warning("AutoIndex FloodWait %ss", e.value)
-                        await asyncio.sleep(e.value + 1)
+                        wait = int(e.value) + 1
+                        if wait > MAX_INLINE_FLOOD_WAIT:
+                            raise IndexRateLimited(wait)
+                        await asyncio.sleep(wait)
                     except ChatForwardsRestricted:
                         return "protected"
                     except Exception as e:
@@ -315,7 +350,7 @@ class AutoIndex:
 
     # ------------------------------------------------------- full channel index
     async def job_status(self, src: int) -> Optional[dict]:
-        return await _col.find_one({"_id": f"job:{src}"})
+        return await asyncio.wait_for(_col.find_one({"_id": f"job:{src}"}), timeout=DB_TIMEOUT)
 
     @property
     def job_running(self) -> bool:
@@ -327,15 +362,17 @@ class AutoIndex:
         if self.job_running:
             raise RuntimeError("Ek index job pehle se chal raha hai (/indexstop se roko)")
 
-        top = 0
-        async for m in self.app.get_chat_history(src, limit=1):
-            top = m.id
-
         doc = await self.job_status(src) if resume else None
         same_route = bool(doc and doc.get("dest") == dest)
-        if same_route and doc.get("version") == INDEX_VERSION and doc.get("status") in ("stopped", "error", "running") and start_id == 1:
+        if same_route and doc.get("version") == INDEX_VERSION and doc.get("status") in ("stopped", "error", "running", "partial", "rate_wait") and start_id == 1:
             job = doc
+            delay = float(job.get("retry_at", 0)) - time.time()
+            if delay > 0:
+                raise RuntimeError(f"Telegram rate limit active. Wait {int(delay) + 1}s, then /indexall.")
         else:
+            top = 0
+            async for m in bounded_messages(self.app.get_chat_history(src, limit=1)):
+                top = m.id
             lower = max(1, start_id)
             if same_route and doc.get("version") == INDEX_VERSION and doc.get("status") == "done" and start_id == 1:
                 lower = max(lower, int(doc.get("last_id", 0)) + 1)
@@ -343,12 +380,13 @@ class AutoIndex:
                 "_id": f"job:{src}", "version": INDEX_VERSION, "src": src, "dest": dest,
                 "next_id": lower, "last_id": top, "total_media": 0,
                 "copied": 0, "dup": 0, "skipped": 0, "protected": 0,
-                "failed": 0, "scanned": 0,
+                "failed": 0, "failed_ids": [], "scanned": 0,
                 "video_copied": 0, "photo_copied": 0, "pdf_copied": 0,
             }
             # A previous video-only run has no destination ledger. Preserve its known
             # scanned video range while rescanning for previously unsupported media.
-            if same_route and doc.get("version") != INDEX_VERSION and start_id == 1:
+            if (same_route and doc.get("version") != INDEX_VERSION and start_id == 1
+                    and doc.get("copied", 0) > 0 and not doc.get("failed", 0)):
                 job["legacy_video"] = {
                     "last_id": int(doc.get("last_id", 0)),
                     "lower": 1 if doc.get("status") == "done" else int(doc.get("next_id", 1)),
@@ -358,10 +396,10 @@ class AutoIndex:
                     "doc_offset_id": int(doc.get("doc_offset_id", 0)),
                 }
             try:
-                counts = [
-                    await self.app.search_messages_count(src, filter=f)
+                counts = await asyncio.wait_for(asyncio.gather(*(
+                    self.app.search_messages_count(src, filter=f)
                     for f in (enums.MessagesFilter.VIDEO, enums.MessagesFilter.PHOTO, enums.MessagesFilter.DOCUMENT)
-                ]
+                )), timeout=COUNT_TIMEOUT)
                 # Full-history total is an estimate; incremental runs have no accurate total.
                 if lower == 1:
                     job["total_media"] = sum(int(n or 0) for n in counts)
@@ -369,9 +407,13 @@ class AutoIndex:
                 pass
         job["status"] = "running"
         job["error"] = None
+        job["retry_at"] = 0
+        job.setdefault("failed_ids", [])
+        job["activity"] = "Starting scan"
+        job["activity_at"] = time.time()
         self.job = job
         self._job_stop = False
-        await _col.replace_one({"_id": job["_id"]}, job, upsert=True)
+        await asyncio.wait_for(_col.replace_one({"_id": job["_id"]}, job, upsert=True), timeout=DB_TIMEOUT)
         self._job_task = asyncio.create_task(self._run_job(job, notify))
         return job
 
@@ -382,7 +424,10 @@ class AutoIndex:
         return True
 
     async def _save_job(self, job):
-        await _col.update_one({"_id": job["_id"]}, {"$set": {k: v for k, v in job.items() if k != "_id"}}, upsert=True)
+        await asyncio.wait_for(
+            _col.update_one({"_id": job["_id"]}, {"$set": {k: v for k, v in job.items() if k != "_id"}}, upsert=True),
+            timeout=DB_TIMEOUT,
+        )
 
     @staticmethod
     def _legacy_video_seen(job, m, phase, kind):
@@ -394,6 +439,28 @@ class AutoIndex:
         offset = previous.get(f"{phase}_offset_id", 0)
         return previous.get(f"{phase}_done", False) or bool(offset and m.id >= offset)
 
+    @staticmethod
+    def _set_activity(job, activity, current_id=None):
+        job["activity"] = activity
+        job["current_id"] = current_id
+        job["activity_at"] = time.time()
+
+    async def _process_item(self, job, m, dest):
+        kind = self.media_kind(m)
+        if not kind:
+            return "skipped"
+        self._set_activity(job, f"Copying {kind}", m.id)
+        try:
+            result = await self._copy_one(m, dest)
+        except IndexRateLimited:
+            raise
+        except Exception as e:
+            logger.warning("AutoIndex item %s failed: %s", m.id, type(e).__name__)
+            result = "failed"
+        if result == "copied":
+            job[f"{kind}_copied"] += 1
+        return result
+
     async def _run_job(self, job: dict, notify) -> None:
         app, src, dest = self.app, job["src"], job["dest"]
         last_update = 0.0
@@ -403,14 +470,35 @@ class AutoIndex:
             ("doc", enums.MessagesFilter.DOCUMENT),
         )
         try:
+            # Retry unresolved items from the previous invocation once. Other media
+            # are scanned even when one particular copy could not be completed.
+            for mid in list(job["failed_ids"]):
+                if self._job_stop:
+                    break
+                self._set_activity(job, "Retrying failed item", mid)
+                try:
+                    m = await asyncio.wait_for(app.get_messages(src, mid), timeout=SCAN_TIMEOUT)
+                    result = await self._process_item(job, m, dest)
+                except IndexRateLimited:
+                    raise
+                except Exception as e:
+                    logger.warning("AutoIndex retry %s failed: %s", mid, type(e).__name__)
+                    result = "failed"
+                if result != "failed":
+                    job["failed_ids"].remove(mid)
+                    job["failed"] = len(job["failed_ids"])
+                    job[result] += 1
+                    await self._save_job(job)
+                await asyncio.sleep(0.25)
             for phase, media_filter in phases:
                 if self._job_stop:
                     break
                 offset_key, done_key = f"{phase}_offset_id", f"{phase}_done"
                 if job.get(done_key):
                     continue
+                self._set_activity(job, f"Scanning {phase} messages")
                 before = int(job.get(offset_key, 0) or 0)
-                async for m in app.search_messages(src, filter=media_filter):
+                async for m in bounded_messages(app.search_messages(src, filter=media_filter)):
                     if self._job_stop:
                         break
                     if m.id > job["last_id"] or (before and m.id >= before):
@@ -419,44 +507,54 @@ class AutoIndex:
                         break
                     kind = self.media_kind(m)
                     is_document = bool(getattr(m, "document", None))
-                    # Native photos/videos have dedicated phases, documents only in doc phase.
+                    # Native photos/videos have dedicated phases; documents use doc phase.
                     belongs = (phase == "doc" and is_document) or (phase != "doc" and not is_document and kind == phase)
                     if not kind or not belongs:
                         result = "skipped"
                     elif self._legacy_video_seen(job, m, phase, kind):
                         result = "dup"
                     else:
-                        result = await self._copy_one(m, dest)
-                        if result == "failed":
-                            # Leave the cursor at the previous completed item, so /indexall retries.
-                            job["failed"] += 1
-                            raise RuntimeError(f"Copy failed for message {m.id}; resume with /indexall")
-                        if result == "copied":
-                            job[f"{kind}_copied"] += 1
+                        result = await self._process_item(job, m, dest)
                         await asyncio.sleep(0.25)
-                    job[result] += 1
+                    if result == "failed":
+                        if m.id not in job["failed_ids"]:
+                            job["failed_ids"].append(m.id)
+                        job["failed"] = len(job["failed_ids"])
+                    else:
+                        job[result] += 1
                     job["scanned"] += 1
                     job[offset_key] = m.id
-                    # Persist the checkpoint for every processed item, with progress edits throttled.
+                    self._set_activity(job, f"Scanning {phase} messages", m.id)
                     await self._save_job(job)
                     now = time.monotonic()
                     if now - last_update >= 4:
-                        await notify(job, False)
+                        await safe_notify(notify, job)
                         last_update = now
                 if not self._job_stop:
                     job[done_key] = True
                     await self._save_job(job)
-            job["status"] = "stopped" if self._job_stop else "done"
-            if not self._job_stop:
+            if self._job_stop:
+                job["status"] = "stopped"
+            elif job["failed_ids"]:
+                job["status"] = "partial"
+                job["error"] = "Some items could not be copied. Run /indexall to retry only failed items."
+            else:
+                job["status"] = "done"
                 job["next_id"] = job["last_id"] + 1
+        except IndexRateLimited as e:
+            job["status"], job["error"] = "rate_wait", str(e)
+            job["retry_at"] = e.retry_at
+        except asyncio.TimeoutError:
+            job["status"], job["error"] = "error", "Telegram or MongoDB timed out. Resume with /indexall."
         except Exception as e:
-            logger.exception("AutoIndex job crashed")
+            logger.exception("AutoIndex job interrupted")
             job["status"], job["error"] = "error", str(e)
-        await self._save_job(job)
+        self._set_activity(job, job["status"], job.get("current_id"))
         try:
-            await notify(job, True)
+            await self._save_job(job)
         except Exception:
-            pass
+            logger.exception("AutoIndex final checkpoint could not be saved")
+        await safe_notify(notify, job, True)
 
     async def auto_resume_jobs(self, bot_client=None) -> None:
         """Restart ke baad koi bhi interrupted (status='running') index job automatically resume karo."""
@@ -474,6 +572,8 @@ class AutoIndex:
             return
         if doc.get("version") != INDEX_VERSION:
             # Do not silently broaden an interrupted video-only job on deployment.
+            doc["status"] = "stopped"
+            self.job = doc
             await _col.update_one({"_id": doc["_id"]}, {"$set": {"status": "stopped"}})
             logger.info("Legacy index job paused. Run /indexall to opt into video/photo/PDF.")
             return
@@ -544,4 +644,5 @@ async def _send_bot2_log(bot_client, chat_id, text: str) -> None:
             pass
 
 autoindex = AutoIndex()
+
 

@@ -73,6 +73,8 @@ class MockApp:
         self.copies = []
         self.fail = set()
         self.restricted = set()
+        self.hang = set()
+        self.rate_limit = set()
 
     async def get_chat_history(self, src, limit=1):
         if self.messages:
@@ -87,7 +89,16 @@ class MockApp:
             if getattr(m, field):
                 yield m
 
+    async def get_messages(self, src, mid):
+        return next((m for m in self.messages if m.id == mid), None)
+
     async def copy_message(self, dest, src, mid):
+        if mid in self.hang:
+            await asyncio.sleep(10)
+        if mid in self.rate_limit:
+            e = Flood()
+            e.value = 100
+            raise e
         if mid in self.restricted:
             raise Restricted()
         if mid in self.fail:
@@ -144,8 +155,9 @@ class IndexAllTests(unittest.IsolatedAsyncioTestCase):
         self.app = MockApp([msg(1, "video"), msg(2, "video"), msg(3, "photo")])
         self.app.fail.add(1)
         job = await self.run_job()
-        self.assertEqual(job["status"], "error")
-        self.assertEqual(job["copied"], 1)
+        self.assertEqual(job["status"], "partial")
+        self.assertEqual(job["copied"], 2)
+        self.assertEqual(job["failed_ids"], [1])
         self.app.fail.clear()
         job = await self.run_job()
         self.assertEqual(job["status"], "done")
@@ -155,10 +167,49 @@ class IndexAllTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["pdf_copied"], 1)
         self.assertEqual(len(self.app.copies), 4)
 
+    async def test_copy_timeout_does_not_block_other_items(self):
+        self.module.COPY_TIMEOUT = 0.02
+        self.app = MockApp([msg(1, "video"), msg(2, "video"), msg(3, "photo")])
+        self.app.hang.add(2)
+        job = await self.run_job()
+        self.assertEqual(job["status"], "partial")
+        self.assertEqual(job["scanned"], 3)
+        self.assertEqual(job["failed_ids"], [2])
+        self.assertEqual(job["copied"], 2)
+        self.app.hang.clear()
+        job = await self.run_job()
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["failed"], 0)
+        self.assertEqual(job["copied"], 3)
+
+    async def test_long_floodwait_pauses_without_losing_item(self):
+        self.app = MockApp([msg(1, "video"), msg(2, "video")])
+        self.app.rate_limit.add(2)
+        job = await self.run_job()
+        self.assertEqual(job["status"], "rate_wait")
+        self.assertEqual(job["scanned"], 0)
+        self.assertEqual(job.get("video_offset_id", 0), 0)
+        self.assertGreater(job["retry_at"], 0)
+        self.module._col.docs["job:-1001"]["retry_at"] = 0
+        self.app.rate_limit.clear()
+        job = await self.run_job()
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["copied"], 2)
+
+    async def test_legacy_stuck_on_first_message_is_not_skipped(self):
+        self.module._col.docs["job:-1001"] = {
+            "_id": "job:-1001", "src": -1001, "dest": -1002, "status": "stopped",
+            "last_id": 3, "next_id": 1, "video_offset_id": 2, "copied": 0, "scanned": 1,
+        }
+        self.app = MockApp([msg(1, "video"), msg(2, "video"), msg(3, "photo")])
+        job = await self.run_job()
+        self.assertEqual(job["copied"], 3)
+        self.assertEqual(job["dup"], 0)
+
     async def test_legacy_job_backfills_new_types(self):
         self.module._col.docs["job:-1001"] = {
             "_id": "job:-1001", "src": -1001, "dest": -1002, "status": "done",
-            "last_id": 3, "next_id": 4, "video_done": True, "doc_done": True,
+            "last_id": 3, "next_id": 4, "video_done": True, "doc_done": True, "copied": 1,
         }
         self.app = MockApp([msg(1, "video"), msg(2, "photo"), msg(3, "document", "", "a.pdf")])
         job = await self.run_job()
@@ -170,3 +221,4 @@ class IndexAllTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -313,13 +313,15 @@ def _job_text(job: dict, final: bool = False) -> str:
         "running": "⏳ <b>Indexing chal rahi hai...</b>",
         "done": "✅ <b>Indexing complete!</b>",
         "stopped": "⏹ <b>Indexing ruki</b> (/indexall se resume)",
-        "error": "❌ <b>Indexing error</b>",
+        "error": "❌ <b>Indexing error</b> (/indexall se resume)",
+        "partial": "⚠️ <b>Scan complete — failed files pending</b> (/indexall se retry)",
+        "rate_wait": "⏱ <b>Telegram rate limit — paused</b>",
     }.get(status, "ℹ️")
 
     scanned = int(job.get("scanned", 0))
     total_media = int(job.get("total_media", 0))
 
-    if status == "done":
+    if status in ("done", "partial"):
         pct = 100
     elif total_media > 0:
         pct = min(99, int(scanned * 100 / total_media))
@@ -356,7 +358,12 @@ def _job_text(job: dict, final: bool = False) -> str:
         f"♻️ Duplicate skip : <code>{job['dup']}</code>\n"
         f"⏭ Unsupported skip : <code>{job['skipped']}</code>\n"
         f"🔒 Protected skip : <code>{job.get('protected', 0)}</code>\n"
-        f"⚠️ Failed : <code>{job['failed']}</code>"
+        f"⚠️ Failed (retry pending) : <code>{job['failed']}</code>"
+        + (f"\n🔎 Current : <code>{escape(str(job.get('activity')))}</code>"
+           + (f" | ID: <code>{int(job['current_id'])}</code>" if job.get("current_id") else "")
+           + f" ({max(0, int(time.time() - job.get('activity_at', time.time())))}s)"
+           if job.get("activity") else "")
+        + (f"\n⏳ Retry after : <code>{max(0, int(job['retry_at'] - time.time()) + 1)}s</code>" if job.get("retry_at") else "")
         + (f"\n\n<code>{escape(str(job.get('error')))}</code>" if job.get("error") else "")
     )
 
@@ -523,4 +530,5 @@ async def _run_apienrich(api_db, sts):
             pass
     finally:
         _ENRICH["running"] = False
+
 
