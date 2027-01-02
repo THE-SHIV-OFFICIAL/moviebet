@@ -21,7 +21,10 @@ async def _allowed_dest(_, __, message):
 @Client.on_message(filters.create(_allowed_dest) & media_filter)
 async def media(bot, message):
     """Media Handler - instant, no download/upload."""
+    if autoindex.is_archive_only_message(message):
+        return
     extracted = extract_media(message)
     if extracted is None:
         return
     await save_file(bot, extracted)
+
